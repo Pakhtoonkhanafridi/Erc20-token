@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/**
+ * @title ERC20 PDR Token
+ * @author You
+ * @notice A clean, dependency-free ERC-20 implementation aligned with EIP-20 (2017),
+ *         designed from a Product Design Requirements (PDR) perspective.
+ *
+ * PDR Snapshot
+ * ------------
+ * Purpose: Provide a fungible token primitive interoperable with wallets, DEXes, and dApps.
+ * Scope: Standard ERC-20 interface + metadata; optional owner mint/burn; optional pause.
+ * Success: Correctness, gas-efficiency, and interface-compatibility.
+ * Non-Goals: No upgradeability proxy, no complex role systems, no permit (EIP-2612).
+ *
+ * Key Requirements
+ * - EIP-20 functions: totalSupply, balanceOf, transfer, allowance, approve, transferFrom.
+ * - Events: Transfer, Approval.
+ * - Metadata: name, symbol, decimals.
+ * - Security: checked arithmetic (solc ^0.8), onlyOwner for mint/burn/pause.
+ * - Extensibility: Hooks _beforeTokenTransfer/_afterTokenTransfer.
+ * - Operability: Constructor parameters for name/symbol/decimals/initialSupply/initialOwner.
+ * - Observability: Revert reasons; minimal, readable code structure.
+ *
+ * Benefits
+ * - Interoperable across EVM tooling; easy integration with DEX, wallets.
+ * - Minimal surface area → simpler audits and reduced "stack too deep" risk.
+ * Limitations
+ * - No EIP-2612 permit; no snapshots; no access control roles beyond owner.
+ * Use Cases
+ * - Utility tokens, governance base-layer (with off-chain voting), loyalty points, etc.
+ */
+
+/// @dev Lightweight Context to support meta-like patterns if extended later.
+abstract contract Context {
+    function _msgSender() internal view virtual returns (address) {
+        return msg.sender;
+    }
+
+    function _msgData() internal view virtual returns (bytes calldata) {
+        return msg.data;
+    }
+}
+
+/// @dev Simple Ownable (owner can transfer ownership).
+abstract contract Ownable is Context {
+    address private _owner;
+
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    constructor(address initialOwner) {
+        require(initialOwner != address(0), "Owner=0");
+        _owner = initialOwner;
+        emit OwnershipTransferred(address(0), initialOwner);
+    }
+
+    modifier onlyOwner() {
+        require(owner() == _msgSender(), "Not owner");
+        _;
+    }
+
+    function owner() public view returns (address) {
+        return _owner;
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "Owner=0");
+        emit OwnershipTransferred(_owner, newOwner);
+        _owner = newOwner;
+    }
+}
+
+/// @dev Optional pausability.
+abstract contract Pausable is Context {
+    bool private _paused;
+    event Paused(address indexed account);
+    event Unpaused(address indexed account);
+
+    constructor(bool startPaused) {
+        if (startPaused) {
+            _paused = true;
+            emit Paused(_msgSender());
+        }
+    }
+
+    modifier whenNotPaused() {
+        require(!_paused, "Paused");
+        _;
+    }
+
+    modifier whenPaused() {
+        require(_paused, "Not paused");
+        _;
+    }
+
+    function paused() public view returns (bool) {
+        return _paused;
+    }
+
+    function _pause() internal whenNotPaused {
+        _paused = true;
+        emit Paused(_msgSender());
+    }
+
+    function _unpause() internal whenPaused {
+        _paused = false;
+        emit Unpaused(_msgSender());
+    }
+}
+
+/// @dev Minimal ERC-20 interface (EIP-20)
+interface IERC20 {
+    function totalSupply() external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 value) external returns (bool);
+    function allowance(address owner, address spender) external view returns (uint256);
+    function approve(address spender, uint256 value) external returns (bool);
+    function transferFrom(address from, address to, uint256 value) external returns (bool);
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+}
+
+/// @dev ERC-20 metadata extension
+interface IERC20Metadata is IERC20 {
+    function name() external view returns (string memory);
+    function symbol() external view returns (string memory);
+    function decimals() external view returns (uint8);
+}
+
+contract ERC20PDRToken is Context, Ownable, Pausable, IERC20Metadata {
+    // Storage
+    string private _name;
+    string private _symbol;
+    uint8 private _decimals;
+
+    uint256 private _totalSupply;
+    mapping(address => uint256) private _balances;
+    mapping(address => mapping(address => uint256)) private _allowances;
+
+    // Constructor
+    constructor(
+        string memory name_,
+        string memory symbol_,
+        uint8 decimals_,
+        uint256 initialSupply,
+        address initialOwner,
+        bool startPaused
+    ) Ownable(initialOwner) Pausable(startPaused) {
+        require(bytes(name_).length != 0 && bytes(symbol_).length != 0, "Meta");
+        _name = name_;
+        _symbol = symbol_;
+        _decimals = decimals_;
+        if (initialSupply > 0) {
+            _mint(initialOwner, initialSupply);
+        }
+    }
+
+    // ===== Metadata =====
+    function name() external view override returns (string memory) { return _name; }
+    function symbol() external view override returns (string memory) { return _symbol; }
+    function decimals() external view override returns (uint8) { return _decimals; }
+
+    // ===== ERC-20 =====
+    function totalSupply() external view override returns (uint256) { return _totalSupply; }
+
+    function balanceOf(address account) external view override returns (uint256) {
+        return _balances[account];
+    }
+
+    function transfer(address to, uint256 value) external override whenNotPaused returns (bool) {
+        _transfer(_msgSender(), to, value);
+        return true;
+    }
+
+    function allowance(address owner_, address spender) external view override returns (uint256) {
+        return _allowances[owner_][spender];
+    }
+
+    function approve(address spender, uint256 value) external override whenNotPaused returns (bool) {
+        address owner_ = _msgSender();
+        _approve(owner_, spender, value);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 value) external override whenNotPaused returns (bool) {
+        address spender = _msgSender();
+        uint256 currentAllowance = _allowances[from][spender];
+        require(currentAllowance >= value, "Allowance");
+        unchecked { _approve(from, spender, currentAllowance - value); }
+        _transfer(from, to, value);
+        return true;
+    }
+
+    // ===== Owner Controls =====
+    function mint(address to, uint256 value) external onlyOwner whenNotPaused {
+        _mint(to, value);
+    }
+
+    function burn(address from, uint256 value) external onlyOwner whenNotPaused {
+        _burn(from, value);
+    }
+
+    function pause() external onlyOwner { _pause(); }
+    function unpause() external onlyOwner { _unpause(); }
+
+    // ===== Internal Core =====
+    function _transfer(address from, address to, uint256 value) internal {
+        require(from != address(0) && to != address(0), "Zero");
+        uint256 fromBal = _balances[from];
+        require(fromBal >= value, "Balance");
+        unchecked {
+            _balances[from] = fromBal - value;
+            _balances[to] += value;
+        }
+        emit Transfer(from, to, value);
+        _afterTokenTransfer(from, to, value);
+    }
+
+    function _mint(address to, uint256 value) internal {
+        require(to != address(0), "Zero");
+        _beforeTokenTransfer(address(0), to, value);
+        _totalSupply += value;
+        _balances[to] += value;
+        emit Transfer(address(0), to, value);
+        _afterTokenTransfer(address(0), to, value);
+    }
+
+    function _burn(address from, uint256 value) internal {
+        require(from != address(0), "Zero");
+        _beforeTokenTransfer(from, address(0), value);
+        uint256 fromBal = _balances[from];
+        require(fromBal >= value, "Balance");
+        unchecked { _balances[from] = fromBal - value; }
+        _totalSupply -= value;
+        emit Transfer(from, address(0), value);
+        _afterTokenTransfer(from, address(0), value);
+    }
+
+    function _approve(address owner_, address spender, uint256 value) internal {
+        require(owner_ != address(0) && spender != address(0), "Zero");
+        _allowances[owner_][spender] = value;
+        emit Approval(owner_, spender, value);
+    }
+
+    // ===== Hooks (override in extensions) =====
+    function _beforeTokenTransfer(address from, address to, uint256 value) internal virtual {}
+    function _afterTokenTransfer(address from, address to, uint256 value) internal virtual {}
+}
+
+/**
+ * Deployment Notes (Hardhat/Foundry)
+ * - Constructor params: name, symbol, decimals, initialSupply, initialOwner, startPaused
+ *   Example (18 decimals, 1M supply):
+ *   new ERC20PDRToken("PDR Token", "PDR", 18, 1_000_000 ether, msg.sender, false)
+ *
+ * Interface Compatibility
+ * - Strict EIP-20 surface and metadata functions present.
+ * - Events emitted according to spec.
+ *
+ * Auditing Tips
+ * - Check owner powers (mint/burn/pause) match your governance design or remove them.
+ * - Consider adding EIP-2612 permit if gasless approvals are required.
+ * - Consider AccessControl roles if multiple operators are needed.
+ */
